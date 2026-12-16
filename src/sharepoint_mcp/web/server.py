@@ -25,7 +25,8 @@ from sharepoint_mcp.web.client import WebClient
 from sharepoint_mcp.web.errors import WebError
 
 _OWN_ONLY = (
-    "WEB PROFILE: works only in the signed-in user's own OneDrive "
+    "WEB PROFILE, UNVERIFIED (never succeeded against a real tenant): "
+    "works only in the signed-in user's own OneDrive "
     "(https://<tenant>-my.sharepoint.com/personal/<user>); any other target is refused. "
 )
 _DESCRIPTIONS = {

@@ -263,11 +263,13 @@ mcp-server-sharepoint setup   # installs Chromium
 | `SP_BROWSER_PROFILE` | Browser profile folder; default `~/.synca/profiles/<SP_PROFILE>`, shared with the Outlook and Teams web servers |
 | `SP_ALLOW_WRITES` | As above. On a web profile writing is also limited to your own OneDrive |
 
-Available: `sp_auth_*`, `sp_site_list`, `sp_site_drive_list`, `sp_drive_folder_list`, `sp_drive_file_read`, `sp_search_query`, `sp_drive_file_upload`, `sp_drive_file_delete`, and two tools only this type has: `sp_share_received_list` (shared with me) and `sp_drive_item_resolve` (what a sharing link points to).
+Available: `sp_auth_*`, `sp_site_list`, `sp_site_drive_list`, `sp_drive_folder_list`, `sp_drive_file_read`, `sp_search_query`, and two tools only this type has: `sp_share_received_list` (shared with me) and `sp_drive_item_resolve` (what a sharing link points to).
+
+**Unverified:** `sp_drive_file_upload` and `sp_drive_file_delete`. They register only with `SP_ALLOW_WRITES=true`; keep it `false` on a web profile for now. In the one tenant tested, upload was refused with status 403 `accessDenied` although the user owns the OneDrive. The cause is open, and delete has never run against a real tenant.
 
 Known limits:
 
-- Upload was refused with status 403 `accessDenied` in the one tenant tested, although the user owns the OneDrive. The cause is open; reading back and deleting have not run against a real tenant.
+- `sp_drive_file_read` is covered by unit tests only.
 - `login` and `sp_auth_begin` need a display. On a headless machine, sign in through the Outlook or Teams web server that shares the profile. The sign-in window has not been tested live.
 - The server waits while another browser runs on the profile (detected on Linux only). Other servers may not wait, so avoid parallel calls.
 
