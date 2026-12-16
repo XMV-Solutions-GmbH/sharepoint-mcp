@@ -32,7 +32,7 @@ from sharepoint_mcp.web.guard import (
     own_base_url,
 )
 
-# Transfers run at below 1 MB/s through the browser and block the server meanwhile.
+# Transfers through the browser are slow and block the server meanwhile.
 MAX_MB = 25
 MAX_BYTES = MAX_MB * 1024 * 1024
 # SharePoint writes properties into these files, so the listed size can differ slightly.
@@ -202,15 +202,16 @@ def checked_content(res: Response, raw: dict[str, Any]) -> bytes:
     if page and not re.search(r"\.(x?html?|aspx|mht)$", name, re.IGNORECASE):
         raise WebError("transport", "SharePoint sent a web page instead of the file.")
     received = len(res.body)
-    expected = []
-    if isinstance(raw.get("size"), int) and (not _OFFICE.search(name) or not received):
-        expected.append(raw["size"])
+    listed = raw.get("size")
+    # More than listed is fine: SharePoint can change a file on download, e.g. to protect it.
+    too_short = isinstance(listed, int) and received < listed
+    if too_short and (not _OFFICE.search(name) or not received):
+        raise WebError("transport", f"Incomplete file: {received} of {listed} bytes received.")
     announced = res.headers.get("content-length", "")
-    if announced.isdigit() and "content-encoding" not in res.headers:
-        expected.append(int(announced))
-    for size in expected:
-        if size != received:
-            raise WebError("transport", f"Incomplete file: {received} of {size} bytes received.")
+    if announced.isdigit() and "content-encoding" not in res.headers and int(announced) != received:
+        raise WebError(
+            "transport", f"Damaged download: {received} bytes received, {announced} announced."
+        )
     return res.body
 
 

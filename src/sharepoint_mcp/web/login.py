@@ -24,6 +24,7 @@ from sharepoint_mcp.web.errors import WebError
 
 TIMEOUT_S = 15 * 60
 START_WAIT_S = 10.0
+SETTLE_S = 1.0
 _EXIT_SETUP_MISSING = 3
 
 
@@ -59,7 +60,10 @@ def begin(cfg: WebConfig) -> dict[str, Any]:
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
-    _await_start(window, cfg.browser_profile)
+    if not _await_start(window, cfg.browser_profile):
+        return _view(
+            cfg, "pending", "The sign-in has already finished. Call sp_auth_status to confirm."
+        )
     return _view(
         cfg,
         "pending",
@@ -68,19 +72,28 @@ def begin(cfg: WebConfig) -> dict[str, Any]:
     )
 
 
-def _await_start(window: subprocess.Popen[bytes], profile: Path) -> None:
-    """Wait until the browser runs; raise if the window process failed right away."""
+def _await_start(window: subprocess.Popen[bytes], profile: Path) -> bool:
+    """Wait until the browser runs and stays up.
+
+    Returns False if the sign-in has already succeeded and the window is closed again;
+    raises if the window did not open or died at once.
+    """
     can_see = Path("/proc/self/cmdline").exists()
     deadline = time.monotonic() + (START_WAIT_S if can_see else 2.0)
-    while time.monotonic() < deadline and not profile_in_use(profile):
-        code = window.poll()
-        if code == _EXIT_SETUP_MISSING:
-            raise browser_error(RuntimeError("Executable doesn't exist"))
-        if code:
-            raise WebError("transport", "The sign-in window did not open.")
-        if code == 0:
-            return  # already signed in, the window is closed again
+    while window.poll() is None and not profile_in_use(profile) and time.monotonic() < deadline:
         time.sleep(0.1)
+    # A browser without a usable display starts and dies: look again a moment later.
+    time.sleep(SETTLE_S)
+    while can_see and window.poll() is None and not profile_in_use(profile):
+        if time.monotonic() > deadline:
+            raise WebError("transport", "The sign-in window did not open in time.")
+        time.sleep(0.1)
+    code = window.poll()
+    if code == _EXIT_SETUP_MISSING:
+        raise browser_error(RuntimeError("Executable doesn't exist"))
+    if code:
+        raise WebError("transport", "The sign-in window did not open or was closed at once.")
+    return code is None
 
 
 def status(cfg: WebConfig, client: WebClient) -> dict[str, Any]:

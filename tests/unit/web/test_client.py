@@ -101,6 +101,21 @@ def test_list_folder_pages_up_to_the_limit(tenant: FakeTenant) -> None:
     assert (items[1]["type"], items[1]["web_url"]) == ("folder", "theirs")
 
 
+def test_list_folder_refuses_a_foreign_paging_link(tenant: FakeTenant) -> None:
+    tenant.answers[ROOT] = {"id": "r", "folder": {}, "parentReference": {"driveId": "b!d"}}
+    evil = "https://evil.com/next"
+    tenant.answers[f"GET {SITE}/_api/v2.0/drives/b!d/items/r/children?$top=100"] = {
+        "value": [{"name": "1", "file": {}}],
+        "@odata.nextLink": evil,
+    }
+    # Both the probe and the page would succeed there, so only the host check can refuse.
+    tenant.answers[f"GET https://evil.com{WHO}"] = {"LoginName": "x"}
+    tenant.answers[f"GET {evil}"] = {"value": [{"name": "2", "file": {}}]}
+    with pytest.raises(WebError, match="bad_input"):
+        tenant.client().list_folder(f"{SITE}/teams/a")
+    assert not any("evil.com" in key for key, _ in tenant.calls)
+
+
 def test_read_file_follows_redirects_inside_the_tenant_only(tenant: FakeTenant) -> None:
     content = f"GET {SITE}/_api/v2.0/drives/b!d/items/f/content"
     tenant.answers[ROOT] = {
@@ -179,9 +194,13 @@ def test_read_file_refuses_redirects_to_pages(
     ("raw", "answer", "expected"),
     [
         (_file(size=9), Response(200, b"short"), "5 of 9 bytes"),
-        (_file("x.docx", 9), Response(200, b"short", {"content-length": "8"}), "5 of 8 bytes"),
+        (_file("x.docx", 9), Response(200, b"short", {"content-length": "8"}), "8 announced"),
+        (_file(size=3), Response(200, b"short", {"content-length": "4"}), "4 announced"),
         (_file("x.docx", 9), Response(200, b""), "0 of 9 bytes"),
         (_file(), Response(200, b"<html>", {"content-type": "text/html; charset=utf-8"}), "page"),
+        # Accepted: a protected PDF grows on download.
+        (_file("x.pdf", 3), Response(200, b"short"), None),
+        (_file("x.pdf", 3), Response(200, b"short", {"content-length": "5"}), None),
         # Accepted: SharePoint may list an Office file with a slightly different size.
         (_file("x.docx", 9), Response(200, b"short"), None),
         (_file("x.html", 6), Response(200, b"<html>", {"content-type": "text/html"}), None),
@@ -263,3 +282,11 @@ def test_shared_list_works_without_a_confirmed_own_onedrive() -> None:
     assert [item["name"] for item in result["shared_list"]] == ["a.txt"]
     assert "own items are included" in result["note"]
     assert not any("-path" in key for key, _ in tenant.calls)
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_shared_list_does_not_hide_other_failures(tenant: FakeTenant, status: int) -> None:
+    tenant.answers[PROPS] = Response(status)
+    with pytest.raises(WebError, match=f"transport.*{status}"):
+        tenant.client().shared_with_me()
+    assert not any("/_api/search/query" in key for key, _ in tenant.calls)

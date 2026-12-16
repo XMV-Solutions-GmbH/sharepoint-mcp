@@ -77,6 +77,25 @@ def test_requests_never_follow_redirects(playwright: FakePlaywright, tmp_path: P
     assert playwright.closed == 1
 
 
+@pytest.mark.parametrize(
+    ("landed_on", "expected"),
+    [
+        (f"{SITE}/SitePages/Home.aspx", True),
+        ("https://login.microsoftonline.com/common/oauth2", False),
+        (f"https://evil.com/?x={SITE}", False),
+    ],
+)
+def test_sign_in_succeeds_only_on_the_wanted_origin(landed_on: str, expected: bool) -> None:
+    page = SimpleNamespace(
+        url=landed_on,
+        goto=lambda *_a, **_k: None,
+        wait_for_timeout=lambda _ms: None,
+        close=lambda: None,
+    )
+    http = browser._BrowserHttp(SimpleNamespace(new_page=lambda: page))
+    assert http.sign_in(SITE) is expected
+
+
 def test_login_probe_never_follows_redirects(playwright: FakePlaywright) -> None:
     assert login.run_window("/p", MY) is True
     assert playwright.requests[0]["max_redirects"] == 0
@@ -155,7 +174,7 @@ def test_only_one_browser_runs_at_a_time(playwright: FakePlaywright, tmp_path: P
 @pytest.fixture
 def window(monkeypatch: pytest.MonkeyPatch, playwright: FakePlaywright, tmp_path: Path) -> Any:
     """A sign-in process whose exit code and visibility the test controls."""
-    state = SimpleNamespace(exit_code=None, polls=0, visible_after=3)
+    state = SimpleNamespace(exit_code=None, polls=0, visible_after=3, code_after_settling=None)
 
     def poll() -> int | None:
         state.polls += 1
@@ -164,17 +183,33 @@ def window(monkeypatch: pytest.MonkeyPatch, playwright: FakePlaywright, tmp_path
     def in_use(_: Path) -> bool:
         return bool(state.polls >= state.visible_after)
 
+    def sleep(seconds: float) -> None:
+        if seconds == login.SETTLE_S and state.code_after_settling is not None:
+            state.visible_after = float("inf")
+            state.exit_code = state.code_after_settling
+
     monkeypatch.setattr(login, "has_display", lambda: True)
     monkeypatch.setattr(login, "profile_in_use", in_use)
     monkeypatch.setattr("subprocess.Popen", lambda *_a, **_k: SimpleNamespace(poll=poll))
-    monkeypatch.setattr("time.sleep", lambda _s: None)
+    monkeypatch.setattr("time.sleep", sleep)
     state.cfg = type(CFG)("test", tmp_path / "new", SITE, MY)
     return state
 
 
 def test_begin_returns_once_the_window_is_visible(window: Any) -> None:
-    assert login.begin(window.cfg)["status"] == "pending"
-    assert window.polls == 3
+    assert "has opened" in login.begin(window.cfg)["instructions"]
+    assert window.polls >= 3
+
+
+def test_begin_notices_a_browser_that_dies_at_once(window: Any) -> None:
+    window.code_after_settling = 1
+    with pytest.raises(WebError, match="did not open or was closed at once"):
+        login.begin(window.cfg)
+
+
+def test_begin_tells_when_the_sign_in_has_already_finished(window: Any) -> None:
+    window.code_after_settling = 0
+    assert "already finished" in login.begin(window.cfg)["instructions"]
 
 
 def test_begin_reports_a_window_that_did_not_open(window: Any) -> None:
