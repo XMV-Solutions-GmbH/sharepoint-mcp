@@ -21,6 +21,10 @@ NEXT_STEP = {
     "profile_busy": "Another server is using the browser profile. Retry in a minute.",
     "write_disabled": "Only the operator can enable writing, with SP_ALLOW_WRITES=true.",
     "write_forbidden": "A web profile writes only to the signed-in user's own OneDrive.",
+    "no_write_permission": "Ask the operator to get write permission for this location.",
+    "write_refused": (
+        "Report the status, code and message to the operator; do not look for a way around it."
+    ),
     "unsupported": "Use a profile with SP_CONNECTION=graph for this tool.",
     "setup_missing": "Ask the operator to install what the message names.",
     "transport": "Retry once; if it keeps failing, report the message.",
@@ -32,6 +36,7 @@ class WebError(RuntimeError):
 
     def __init__(self, kind: str, message: str) -> None:
         self.kind = kind
+        self.message = message
         super().__init__(f"({kind}) {message} {NEXT_STEP[kind]}")
 
 

@@ -35,6 +35,9 @@ from sharepoint_mcp.web.guard import (
 MAX_BYTES = 100 * 1024 * 1024
 _JSON = {"accept": "application/json;odata=nometadata"}
 _HIT_PROPS = "Title,Path,IsContainer,Size,LastModifiedTime,Author"
+# Bits of SharePoint's EffectiveBasePermissions, low half.
+_ADD_ITEMS = 0x2
+_DELETE_ITEMS = 0x8
 _SITE = re.compile(r"/(sites|teams|portals|personal)/[^/:]+", re.IGNORECASE)
 _BAD_NAME = re.compile(r'["*:<>?/\\|\x00-\x1f]|^[\s.]|[\s.]$|^~\$|^$')
 
@@ -218,19 +221,50 @@ class _Session:
             self._own = OwnDrive(base, str(drive.get("id") or ""), library)
         return self._own
 
-    def write(self, path: str, data: bytes | None = None) -> Response:
-        """POST to `path` below the user's own OneDrive site."""
+    def write(self, path: str, needed: int, data: bytes | None = None) -> Response:
+        """POST to `path` below the user's own OneDrive site.
+
+        `needed` is the permission bit the write requires; it explains a refusal.
+        """
         own = self.own_drive()
 
         def post(url: str, extra: dict[str, str], body: bytes | None) -> Response:
             assert_write_request("POST", url, writes=self._writes, own=own)
-            return _check(self._http.send("POST", url, {**_JSON, **extra}, body))
+            res = self._http.send("POST", url, {**_JSON, **extra}, body)
+            try:
+                return _check(res)
+            except WebError as err:
+                if res.status == 403 and err.kind == "access_denied":
+                    raise self._explain_refusal(err, own, needed) from None
+                raise
 
         # Check the real write before even asking for the form digest.
         assert_write_request("POST", own.base_url + path, writes=self._writes, own=own)
         digest = _parse(post(f"{own.base_url}/_api/contextinfo", {}, None))
         headers = {"x-requestdigest": str(digest.get("FormDigestValue") or "")}
         return post(own.base_url + path, headers, data)
+
+    def _explain_refusal(self, refusal: WebError, own: OwnDrive, needed: int) -> WebError:
+        """Tell a missing permission from a refusal for another reason."""
+        original = refusal.message
+        try:
+            payload = self.json(
+                f"{own.base_url}/_api/web/GetList(@l)/EffectiveBasePermissions"
+                f"?@l='{odata_literal(own.library)}'"
+            )
+            granted = int(payload["Low"])
+        except Exception:  # whatever goes wrong here must not hide the refusal
+            return WebError(
+                "write_refused",
+                "SharePoint refused the write. Your permissions could not be read, so the cause "
+                f"is unknown. {original}",
+            )
+        if granted & needed:
+            return WebError(
+                "write_refused",
+                f"You have write permission, but SharePoint refused this request. {original}",
+            )
+        return WebError("no_write_permission", f"You have no write permission here. {original}")
 
     def own_file(self, path: str) -> dict[str, Any] | None:
         """Look up a file in the own OneDrive by server-relative path; None if missing."""
@@ -433,6 +467,7 @@ class WebClient:
             res = s.write(
                 f"/_api/web/GetFolderByServerRelativeUrl('{odata_literal(folder)}')"
                 f"/Files/add(url='{odata_literal(target)}',overwrite=false)",
+                _ADD_ITEMS,
                 data,
             )
             item = _parse(res)
@@ -467,7 +502,7 @@ class WebClient:
             found = s.own_file(f"{own.library}/{'/'.join(relative)}")
             if found is None or not found.get("UniqueId"):
                 raise WebError("not_found", "The file was not found, so nothing was deleted.")
-            s.write(f"/_api/web/GetFileById('{found['UniqueId']}')/recycle()")
+            s.write(f"/_api/web/GetFileById('{found['UniqueId']}')/recycle()", _DELETE_ITEMS)
             return {"deleted": True, "path": "/".join(relative)}
 
         return dict(self._run(work))

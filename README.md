@@ -268,6 +268,7 @@ Available: `sp_auth_*`, `sp_site_list`, `sp_site_drive_list`, `sp_drive_folder_l
 Known limits:
 
 - Upload never overwrites, the target folder must exist, and names with `#` or `%` are refused. Delete takes single files and moves them to the recycle bin.
+- When SharePoint refuses a write with status 403, the error says whether you lack write permission, have it and were refused anyway, or whether the cause is unknown, each with SharePoint's own status, code and message.
 - `login` and `sp_auth_begin` need a display. On a headless machine, sign in through the Outlook or Teams web server that shares the profile. The sign-in window has not been tested live.
 - The server waits while another browser runs on the profile (detected on Linux only). Other servers may not wait, so avoid parallel calls.
 

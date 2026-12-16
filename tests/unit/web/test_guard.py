@@ -214,3 +214,56 @@ def test_delete_recycles_one_own_file(tenant: FakeTenant) -> None:
     assert tenant.writes == []
     assert client.delete_file(OWN, "d/t.txt") == {"deleted": True, "path": "d/t.txt"}
     assert [key for key, _ in tenant.writes] == [f"POST {OWN}/_api/contextinfo", f"POST {RECYCLE}"]
+
+
+# ── a write refused by SharePoint ─────────────────────────────────────────
+
+PERMISSIONS = f"GET {OWN}/_api/web/GetList(@l)/EffectiveBasePermissions?@l='{LIBRARY}'"
+DENIED = Response(
+    403, b'{"odata.error":{"code":"-2147024891, Denied","message":{"value":"Access denied."}}}'
+)
+ORIGINAL = r"status 403: -2147024891, Denied Access denied\."
+
+
+@pytest.mark.parametrize(
+    ("permissions", "expected"),
+    [
+        # View only, then a full set without "add items" (0x2): the exact bit counts.
+        ({"High": "0", "Low": "1"}, "no_write_permission.*You have no write permission here"),
+        ({"High": "0", "Low": "4294705149"}, "no_write_permission.*You have no write permission"),
+        (
+            {"High": "2147483647", "Low": "4294705151"},
+            "write_refused.*You have write permission, but SharePoint refused this request",
+        ),
+        (Response(403), "write_refused.*could not be read, so the cause is unknown"),
+        (Response(200, b"<html>"), "write_refused.*could not be read, so the cause is unknown"),
+        ({}, "write_refused.*could not be read, so the cause is unknown"),
+    ],
+)
+def test_refused_upload_names_the_cause(
+    tenant: FakeTenant, local_file: str, permissions: Any, expected: str
+) -> None:
+    tenant.answers[f"POST {ADD}"] = DENIED
+    tenant.answers[PERMISSIONS] = permissions
+    with pytest.raises(WebError, match=rf"{expected}.*{ORIGINAL}"):
+        tenant.client().upload(local_file, OWN)
+
+
+def test_refused_delete_checks_the_delete_permission(tenant: FakeTenant) -> None:
+    tenant.answers[f"GET {OWN}/_api/v2.0/drive/root:/t.txt"] = {
+        "file": {},
+        "parentReference": {"driveId": "b!own"},
+    }
+    tenant.answers[LOOKUP.format("t.txt") + SELECT] = {"UniqueId": UID}
+    tenant.answers[f"POST {RECYCLE}"] = DENIED
+    for low, expected in (("7", "no_write_permission"), ("8", "write_refused.*You have write")):
+        tenant.answers[PERMISSIONS] = {"High": "0", "Low": low}
+        with pytest.raises(WebError, match=rf"{expected}.*{ORIGINAL}"):
+            tenant.client().delete_file(OWN, "t.txt")
+
+
+def test_refused_form_digest_is_explained_too(tenant: FakeTenant, local_file: str) -> None:
+    tenant.answers[f"POST {OWN}/_api/contextinfo"] = DENIED
+    tenant.answers[PERMISSIONS] = {"High": "0", "Low": "15"}
+    with pytest.raises(WebError, match=r"write_refused.*You have write permission"):
+        tenant.client().upload(local_file, OWN)
