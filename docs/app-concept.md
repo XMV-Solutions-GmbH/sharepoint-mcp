@@ -151,7 +151,7 @@ There is no exception to this rule. Tools that previously returned base64 (e.g. 
 
 ### 3. Recursive parent creation is uniform
 
-Any tool that writes to a path (`sp_drive_folder_create`, `sp_drive_file_upload`, `sp_drive_file_checkin` on a path that doesn't yet exist) recursively creates missing parent folders. There is no "creates one level only" tool — the behaviour is the same everywhere and is documented in the tool's docstring.
+Any tool that writes to a path (`sp_drive_folder_create`, `sp_drive_file_upload`, `sp_drive_file_checkin` on a path that doesn't yet exist) recursively creates missing parent folders. There is no "creates one level only" tool — the behaviour is the same everywhere and is documented in the tool's docstring. Exception: on a [web profile](#web-profiles) `sp_drive_file_upload` needs an existing folder.
 
 ### 4. Tool groups are configurable at startup via `SP_TOOL_GROUPS`
 
@@ -250,6 +250,18 @@ If neither is set, `uvx mcp-server-sharepoint` is zero-config.
 ### Service-principal auth (deferred)
 
 Client-credentials flow for unattended automation is out of scope for v0.1. MVP is interactive user auth — every action is attributed to the signed-in user, which is what compliance wants.
+
+---
+
+## Web profiles
+
+Some tenants do not consent to any Graph app. A profile with `SP_CONNECTION=web` therefore works through the user's own signed-in browser profile and SharePoint's REST endpoints instead of Microsoft Graph. Graph stays the default, and the browser is an optional extra (`mcp-server-sharepoint[web]`).
+
+- **One tool surface.** Names, parameters and annotations are those of a Graph profile. A tool without a web implementation stays visible and answers with an `unsupported` error. Two read tools exist on web profiles only: `sp_share_received_list` and `sp_drive_item_resolve`.
+- **Narrower writes.** Besides `SP_ALLOW_WRITES=true`, every write must target the signed-in user's own OneDrive. Upload never overwrites, delete moves single files to the recycle bin. There is no checkout / checkin, so the audit model of this concept applies to Graph profiles only.
+- **No new identity.** Requests carry the user's own session, so SharePoint's permissions, policies and audit log apply as in the browser. A refusal by the tenant is reported, not worked around.
+
+Setup, settings and known limits: [README § Web profiles](../README.md#web-profiles-tenants-without-graph-consent).
 
 ---
 
@@ -392,7 +404,7 @@ Always-true invariants:
 
 - Python 3.11+, packaged for `uvx` / `pipx` install.
 - Single-tenant per process; multi-tenant via `SP_PROFILE` and multiple `mcpServers` entries.
-- Device Code auth, three-tier token store (keyring → plain file → encrypted file).
+- Device Code auth, three-tier token store (keyring → plain file → encrypted file). Web profiles use a signed-in browser profile instead.
 - Read-only by default; writes opt-in via `SP_ALLOW_WRITES=true`.
 - Test layers: unit + integration in CI on every PR; harness against the XMV sandbox in CI nightly + on every release tag; behavioural harness against a cloud agent before every breaking release.
 - Tool design principles from §Tool design principles above bind every release.

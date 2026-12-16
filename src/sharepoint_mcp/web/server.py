@@ -20,8 +20,8 @@ from mcp.types import ToolAnnotations
 
 from sharepoint_mcp.connection import WebConfig
 from sharepoint_mcp.web import login
-from sharepoint_mcp.web.browser import Runner, browser_runner
-from sharepoint_mcp.web.client import WebClient
+from sharepoint_mcp.web.browser import Runner, browser_runner, in_worker
+from sharepoint_mcp.web.client import MAX_MB, WebClient
 from sharepoint_mcp.web.errors import WebError
 
 _OWN_ONLY = (
@@ -37,13 +37,24 @@ _DESCRIPTIONS = {
         "Check whether the browser session reaches SharePoint. status: 'signed_in', 'pending' "
         "(a browser is open on the profile) or 'none' (call sp_auth_begin)."
     ),
+    "sp_drive_file_upload": _OWN_ONLY
+    + (
+        "Upload a local file as a new file. The target folder must already exist; missing "
+        f"folders are not created. An existing file is never overwritten. Up to {MAX_MB} MB; no "
+        "# or % in names. `name` defaults to the local file's name. Returns name, web_url, "
+        "etag, size and last_modified."
+    ),
+    "sp_drive_file_delete": _OWN_ONLY
+    + (
+        "Move one file to the recycle bin of that OneDrive; folders are refused. site_url: the "
+        "OneDrive's URL as above. path: relative to its root, e.g. 'drafts/report.md'."
+    ),
 }
 _NOTES = {
     "sp_site_list": "WEB PROFILE: from the search index; `id` is empty. ",
     "sp_drive_folder_list": "WEB PROFILE: also accepts sharing links. ",
-    "sp_drive_file_read": "WEB PROFILE: also accepts sharing links; up to 100 MB. ",
-    "sp_drive_file_upload": _OWN_ONLY + "The folder must exist; up to 100 MB; no # or % in names. ",
-    "sp_drive_file_delete": _OWN_ONLY + "Single files only; they go to the recycle bin. ",
+    "sp_drive_file_read": "WEB PROFILE: also accepts sharing links; up to "
+    f"{MAX_MB} MB. The server answers no other call meanwhile. ",
 }
 
 
@@ -64,7 +75,7 @@ class WebFastMCP(FastMCP):
         client = WebClient(cfg, runner or browser_runner(cfg.browser_profile), writes=writes)
         self._client = client
         self._handlers: dict[str, Callable[..., Any]] = {
-            "sp_auth_begin": lambda **_: login.begin(cfg),
+            "sp_auth_begin": lambda **_: in_worker(lambda: login.begin(cfg)),
             "sp_auth_status": lambda **_: login.status(cfg, client),
             "sp_site_list": client.sites,
             "sp_site_drive_list": client.drives,
@@ -121,7 +132,8 @@ class WebFastMCP(FastMCP):
                     "List what others share with the signed-in user: `shared_list` is "
                     "SharePoint's own list (mostly files); the other two come from the search "
                     "index and show folders and files readable in other people's OneDrives. "
-                    "Items shared from team sites may be missing. Read-only."
+                    "Items shared from team sites may be missing. `note` is set when the result "
+                    "also contains the user's own items. Read-only."
                 ),
             )(sp_share_received_list)
         if "drive" in groups:

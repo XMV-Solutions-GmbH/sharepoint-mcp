@@ -25,6 +25,9 @@ NEXT_STEP = {
     "write_refused": (
         "Report the status, code and message to the operator; do not look for a way around it."
     ),
+    "outcome_unknown": (
+        "List the folder first to see whether the write happened; repeat it only if it did not."
+    ),
     "unsupported": "Use a profile with SP_CONNECTION=graph for this tool.",
     "setup_missing": "Ask the operator to install what the message names.",
     "transport": "Retry once; if it keeps failing, report the message.",

@@ -80,6 +80,15 @@ def import_playwright() -> Any:
     return sync_api
 
 
+def browser_error(err: BaseException) -> WebError:
+    """Translate a Playwright error."""
+    if "Executable doesn't exist" in str(err):
+        return WebError(
+            "setup_missing", "Chromium is missing: run `mcp-server-sharepoint setup` once."
+        )
+    return WebError("transport", f"Browser: {safe_message(err)}")
+
+
 class _BrowserHttp:
     def __init__(self, context: Any) -> None:
         self._context = context
@@ -115,6 +124,11 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+def in_worker(task: Callable[[], T]) -> T:
+    """Run `task` on the one thread that may start browsers, after those before it."""
+    return _WORKER.submit(task).result()
+
+
 def browser_runner(profile: Path, *, wait_s: float = BUSY_WAIT_S) -> Runner:
     """Return a function that runs work with an `Http` on the browser profile."""
 
@@ -137,6 +151,6 @@ def browser_runner(profile: Path, *, wait_s: float = BUSY_WAIT_S) -> Runner:
                 finally:
                     context.close()
         except sync_api.Error as err:
-            raise WebError("transport", f"Browser: {safe_message(err)}") from None
+            raise browser_error(err) from None
 
-    return lambda work: _WORKER.submit(once, work).result()
+    return lambda work: in_worker(lambda: once(work))

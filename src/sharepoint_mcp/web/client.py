@@ -23,7 +23,7 @@ from sharepoint_mcp.tools.list_folder import _extract_items
 from sharepoint_mcp.tools.read import _write_temp
 from sharepoint_mcp.tools.sites import _one_drive
 from sharepoint_mcp.web.browser import Http, Response, Runner
-from sharepoint_mcp.web.errors import WebError
+from sharepoint_mcp.web.errors import WebError, safe_message
 from sharepoint_mcp.web.guard import (
     OwnDrive,
     assert_own_item,
@@ -32,7 +32,11 @@ from sharepoint_mcp.web.guard import (
     own_base_url,
 )
 
-MAX_BYTES = 100 * 1024 * 1024
+# Transfers run at below 1 MB/s through the browser and block the server meanwhile.
+MAX_MB = 25
+MAX_BYTES = MAX_MB * 1024 * 1024
+# SharePoint writes properties into these files, so the listed size can differ slightly.
+_OFFICE = re.compile(r"\.(doc|dot|xls|xlt|xlsb|ppt|pot|pps|vsd|one)[a-z]?$", re.IGNORECASE)
 _JSON = {"accept": "application/json;odata=nometadata"}
 _HIT_PROPS = "Title,Path,IsContainer,Size,LastModifiedTime,Author"
 # Bits of SharePoint's EffectiveBasePermissions, low half.
@@ -140,6 +144,76 @@ def checked_name(name: str) -> str:
     return name
 
 
+def check_size(size: int) -> None:
+    """Raise if a file is too large to transfer."""
+    if size > MAX_BYTES:
+        raise WebError(
+            "bad_input", f"The file has {size / 1024 / 1024:.1f} MB; the limit is {MAX_MB} MB."
+        )
+
+
+def _is_sign_in(location: str) -> bool:
+    parts = urlparse(location)
+    path = parts.path.lower()
+    return (
+        (parts.hostname or "").startswith("login.")
+        or path.endswith("/authenticate.aspx")
+        or "/_forms/" in path
+    )
+
+
+def _wants_sign_in(res: Response) -> bool:
+    """Whether an answer means that the session is missing or not accepted."""
+    if 300 <= res.status < 400:
+        return _is_sign_in(res.headers.get("location", ""))
+    return res.status in (401, 403)
+
+
+def download_target(res: Response, current: str, cfg: WebConfig) -> str:
+    """Return where a download redirects to; refuse anything that is not file content.
+
+    SharePoint also redirects to pages (access denied, sign-in) that answer with status
+    200, which would otherwise be saved as the file.
+    """
+    location = res.headers.get("location", "")
+    if not location:
+        raise WebError("transport", f"SharePoint sent a redirect without a target ({res.status}).")
+    target = urljoin(current, location)
+    if _is_sign_in(target):
+        raise WebError("auth_expired", "SharePoint asked for a sign-in instead of the file.")
+    path = urlparse(target).path.lower()
+    if path.endswith("/accessdenied.aspx"):
+        raise WebError("access_denied", "SharePoint denied access to the file content.")
+    is_page = path.endswith(".aspx") or "/_layouts/" in path
+    if is_page and not path.endswith("/_layouts/15/download.aspx"):
+        raise WebError("transport", "SharePoint redirected to a page instead of the file.")
+    if f"{urlparse(target).scheme}://{urlparse(target).netloc}" not in (
+        cfg.site_origin,
+        cfg.my_origin,
+    ):
+        raise WebError("transport", "Refused: the download leads to a host outside the tenant.")
+    return target
+
+
+def checked_content(res: Response, raw: dict[str, Any]) -> bytes:
+    """Return the body if it can be the file `raw` describes."""
+    name = str(raw.get("name") or "")
+    page = res.headers.get("content-type", "").lower().startswith("text/html")
+    if page and not re.search(r"\.(x?html?|aspx|mht)$", name, re.IGNORECASE):
+        raise WebError("transport", "SharePoint sent a web page instead of the file.")
+    received = len(res.body)
+    expected = []
+    if isinstance(raw.get("size"), int) and (not _OFFICE.search(name) or not received):
+        expected.append(raw["size"])
+    announced = res.headers.get("content-length", "")
+    if announced.isdigit() and "content-encoding" not in res.headers:
+        expected.append(int(announced))
+    for size in expected:
+        if size != received:
+            raise WebError("transport", f"Incomplete file: {received} of {size} bytes received.")
+    return res.body
+
+
 def _parse(res: Response) -> dict[str, Any]:
     try:
         payload = json.loads(res.body)
@@ -191,13 +265,20 @@ class _Session:
         if origin in self._ready:
             return
         probe = f"{origin}/_api/web/currentuser?$select=LoginName"
-        status = self._http.send("GET", probe, _JSON).status
-        if status != 200:
+        res = self._http.send("GET", probe, _JSON)
+        if _wants_sign_in(res):
             arrived = self._http.sign_in(origin)
-            status = self._http.send("GET", probe, _JSON).status
-            if status != 200:
-                kind = "access_denied" if arrived and status == 403 else "auth_expired"
-                raise WebError(kind, f"{origin} did not accept the session (status {status}).")
+            res = self._http.send("GET", probe, _JSON)
+            # Signed in, but without access to the root site: the request itself decides.
+            no_root_access = arrived and res.status == 403
+            if _wants_sign_in(res) and not no_root_access:
+                raise WebError(
+                    "auth_expired", f"{origin} did not accept the session (status {res.status})."
+                )
+            if no_root_access:
+                self._ready.add(origin)
+                return
+        _check(res)
         self._ready.add(origin)
 
     def get(self, url: str) -> Response:
@@ -230,7 +311,19 @@ class _Session:
 
         def post(url: str, extra: dict[str, str], body: bytes | None) -> Response:
             assert_write_request("POST", url, writes=self._writes, own=own)
-            res = self._http.send("POST", url, {**_JSON, **extra}, body)
+            changes_something = url == own.base_url + path
+            try:
+                res = self._http.send("POST", url, {**_JSON, **extra}, body)
+            except Exception as err:
+                if not changes_something:
+                    raise
+                raise WebError(
+                    "outcome_unknown", f"The answer to the write was lost: {safe_message(err)}"
+                ) from None
+            if changes_something and (res.status >= 500 or res.status == 408):
+                raise WebError(
+                    "outcome_unknown", f"SharePoint failed during the write (status {res.status})."
+                )
             try:
                 return _check(res)
             except WebError as err:
@@ -315,8 +408,18 @@ class WebClient:
         """Return the user name; raises `auth_expired` without a session."""
 
         def work(s: _Session) -> str:
-            s.login_name(self._cfg.my_origin)
-            return s.login_name(self._cfg.site_origin).split("|")[-1]
+            name = ""
+            refusal: WebError | None = None
+            for origin in (self._cfg.my_origin, self._cfg.site_origin):
+                try:
+                    name = s.login_name(origin)
+                except WebError as err:
+                    if err.kind != "access_denied":
+                        raise
+                    refusal = err  # no access to this root site; the other one may tell
+            if not name and refusal:
+                raise refusal
+            return name.split("|")[-1]
 
         return str(self._run(work))
 
@@ -378,16 +481,16 @@ class WebClient:
             raw, origin = s.resolve(url)
             if "file" not in raw:
                 raise WebError("bad_input", "The URL points to a folder, not to a file.")
-            if int(raw.get("size") or 0) > MAX_BYTES:
-                raise WebError("bad_input", "The file is larger than 100 MB.")
-            res = s.get(f"{_item_url(origin, raw)}/content")
+            check_size(int(raw.get("size") or 0))
+            address = f"{_item_url(origin, raw)}/content"
+            res = s.get(address)
             for _ in range(3):
                 if not 300 <= res.status < 400:
                     break
-                # get() refuses a redirect that leaves the tenant.
-                res = s.get(urljoin(f"{origin}/", res.headers.get("location", "")))
+                address = download_target(res, address, self._cfg)
+                res = s.get(address)
             suffix = PurePosixPath(str(raw.get("name") or "")).suffix
-            return _write_temp(_check(res).body, suffix=suffix)
+            return _write_temp(checked_content(_check(res), raw), suffix=suffix)
 
         return str(self._run(work))
 
@@ -423,7 +526,14 @@ class WebClient:
         cfg = self._cfg
 
         def work(s: _Session) -> dict[str, Any]:
-            others = f'path:"{cfg.my_origin}/personal/" AND -path:"{s.own_drive().base_url}"'
+            others = f'path:"{cfg.my_origin}/personal/"'
+            note = None
+            try:
+                others += f' AND -path:"{s.own_drive().base_url}"'
+            except WebError as err:
+                if err.kind not in ("write_forbidden", "not_found", "access_denied"):
+                    raise
+                note = "Your own OneDrive could not be identified, so your own items are included."
             shared = s.json(f"{cfg.my_origin}/_api/v2.0/me/drive/sharedWithMe").get("value") or []
             folders, files = (
                 s.search(f"{others} AND {kind}:true", min(limit, 500))[1]
@@ -433,6 +543,7 @@ class WebClient:
                 "shared_list": [_item(raw) for raw in shared[:limit]],
                 "folders_in_other_onedrives": [_hit(row) for row in folders],
                 "files_in_other_onedrives": [_hit(row) for row in files],
+                "note": note,
             }
 
         return dict(self._run(work))
@@ -450,8 +561,7 @@ class WebClient:
         source = Path(local_path)
         if not source.is_file():
             raise WebError("bad_input", "local_path is not a file.")
-        if source.stat().st_size > MAX_BYTES:
-            raise WebError("bad_input", "The file is larger than 100 MB.")
+        check_size(source.stat().st_size)
         target = checked_name(name or source.name)
         data = source.read_bytes()
 
@@ -470,7 +580,12 @@ class WebClient:
                 _ADD_ITEMS,
                 data,
             )
-            item = _parse(res)
+            try:
+                item = _parse(res)
+            except WebError:
+                raise WebError(
+                    "outcome_unknown", "SharePoint accepted the upload but sent no usable answer."
+                ) from None
             created = str(item.get("ServerRelativeUrl") or f"{folder}/{target}")
             return {
                 "name": str(item.get("Name") or target),

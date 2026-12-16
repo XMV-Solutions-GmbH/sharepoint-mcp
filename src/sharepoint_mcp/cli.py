@@ -94,11 +94,11 @@ def _web_command(command: str, profile: str) -> int:
             raise WebError("setup_missing", "A display is needed to show the sign-in window.")
         if profile_in_use(cfg.browser_profile):
             raise WebError("profile_busy", "The browser profile is in use.")
+        cfg.browser_profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return 0 if run_window(str(cfg.browser_profile), cfg.site_origin) else 1
     except (SharepointConnectionError, WebError) as err:
         sys.stderr.write(f"{err}\n")
         return 2
-    cfg.browser_profile.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return 0 if run_window(str(cfg.browser_profile), cfg.site_origin) else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:

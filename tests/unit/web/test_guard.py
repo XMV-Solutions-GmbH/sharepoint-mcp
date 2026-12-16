@@ -10,7 +10,9 @@ from typing import Any
 
 import pytest
 
+from sharepoint_mcp.web import client as client_module
 from sharepoint_mcp.web.browser import Response
+from sharepoint_mcp.web.client import MAX_BYTES, _Session
 from sharepoint_mcp.web.errors import WebError
 from sharepoint_mcp.web.guard import (
     OwnDrive,
@@ -20,7 +22,7 @@ from sharepoint_mcp.web.guard import (
     own_base_url,
 )
 
-from .conftest import MY, OWN, PROPS, SITE, FakeTenant
+from .conftest import CFG, MY, OWN, PROPS, SITE, FakeTenant
 
 LIBRARY = "/personal/ext-jane_doe_contoso_com/Documents"
 DRIVE = OwnDrive(OWN, "b!own", LIBRARY)
@@ -266,4 +268,98 @@ def test_refused_form_digest_is_explained_too(tenant: FakeTenant, local_file: st
     tenant.answers[f"POST {OWN}/_api/contextinfo"] = DENIED
     tenant.answers[PERMISSIONS] = {"High": "0", "Low": "15"}
     with pytest.raises(WebError, match=r"write_refused.*You have write permission"):
+        tenant.client().upload(local_file, OWN)
+
+
+# ── each check is wired in on its own ─────────────────────────────────────
+
+
+def test_a_forbidden_write_is_refused_before_the_form_digest(tenant: FakeTenant) -> None:
+    with pytest.raises(WebError, match="write_forbidden"):
+        _Session(tenant, CFG, writes=True).write("/_api/web", 2)
+    assert tenant.writes == []
+
+
+def test_every_single_post_passes_the_guard(
+    tenant: FakeTenant, local_file: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent_when_checked: list[tuple[str, int]] = []
+
+    def spy(method: str, url: str, **kwargs: Any) -> None:
+        sent_when_checked.append((f"{method} {url}", len(tenant.writes)))
+        assert_write_request(method, url, **kwargs)
+
+    monkeypatch.setattr(client_module, "assert_write_request", spy)
+    tenant.answers[f"POST {ADD}"] = {"Name": "t.txt"}
+    tenant.client().upload(local_file, OWN)
+    # The n-th request was checked when n-1 had been sent, that is directly before it.
+    for index, (key, _) in enumerate(tenant.writes):
+        assert (key, index) in sent_when_checked
+
+
+SHORTCUT = {"webUrl": f"{OWN}/Documents/link", "parentReference": {"driveId": "b!own"}}
+
+
+def test_upload_refuses_a_shortcut_that_looks_like_an_own_folder(
+    tenant: FakeTenant, local_file: str
+) -> None:
+    raw = {**SHORTCUT, "folder": {}, "remoteItem": {"id": "theirs"}}
+    tenant.answers[f"GET {OWN}/_api/v2.0/drive/root"] = raw
+    tenant.answers[f"POST {_add(f'{LIBRARY}/link')}"] = {"Name": "t.txt"}
+    with pytest.raises(WebError, match="write_forbidden"):
+        tenant.client().upload(local_file, OWN)
+    assert tenant.writes == []
+
+
+def test_delete_refuses_a_shortcut_that_looks_like_an_own_file(tenant: FakeTenant) -> None:
+    raw = {**SHORTCUT, "file": {}, "remoteItem": {"id": "theirs"}}
+    tenant.answers[f"GET {OWN}/_api/v2.0/drive/root:/link"] = raw
+    tenant.answers[LOOKUP.format("link") + SELECT] = {"UniqueId": UID}
+    tenant.answers[f"POST {RECYCLE}"] = {"value": UID}
+    with pytest.raises(WebError, match="write_forbidden"):
+        tenant.client().delete_file(OWN, "link")
+    assert tenant.writes == []
+
+
+def test_upload_names_size_and_limit(tenant: FakeTenant, tmp_path: Path) -> None:
+    big = tmp_path / "big.bin"
+    with big.open("wb") as file:
+        file.truncate(MAX_BYTES + 1024 * 1024)
+    tenant.answers[f"POST {_add(name='big.bin')}"] = {"Name": "big.bin"}
+    with pytest.raises(WebError, match=r"bad_input.*26\.0 MB; the limit is 25 MB"):
+        tenant.client().upload(str(big), OWN)
+    assert tenant.calls == []
+
+
+# ── the answer to a write is lost ─────────────────────────────────────────
+
+
+class _LosesAnswers(FakeTenant):
+    lost = ADD
+
+    def send(self, method: str, url: str, *args: Any, **kwargs: Any) -> Response:
+        if url == self.lost:
+            raise RuntimeError("Timeout 120000ms exceeded.\n  cookie: FedAuth=SECRET")
+        return super().send(method, url, *args, **kwargs)
+
+
+def test_a_lost_answer_leaves_the_outcome_open(local_file: str) -> None:
+    with pytest.raises(WebError, match=r"outcome_unknown.*List the folder first") as caught:
+        _LosesAnswers().client().upload(local_file, OWN)
+    assert "SECRET" not in str(caught.value)
+    assert "Retry once" not in str(caught.value)
+
+
+@pytest.mark.parametrize("answer", [Response(504), Response(500), Response(200, b"<html>")])
+def test_a_useless_answer_leaves_the_outcome_open(
+    tenant: FakeTenant, local_file: str, answer: Response
+) -> None:
+    tenant.answers[f"POST {ADD}"] = answer
+    with pytest.raises(WebError, match="outcome_unknown"):
+        tenant.client().upload(local_file, OWN)
+
+
+def test_a_failure_before_the_write_is_no_open_outcome(tenant: FakeTenant, local_file: str) -> None:
+    tenant.answers[f"POST {OWN}/_api/contextinfo"] = Response(503)
+    with pytest.raises(WebError, match="transport"):
         tenant.client().upload(local_file, OWN)

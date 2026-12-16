@@ -7,14 +7,22 @@ from __future__ import annotations
 
 import base64
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from sharepoint_mcp.web.browser import Response, profile_in_use
-from sharepoint_mcp.web.client import build_kql, checked_name, share_id, site_base, tenant_origin
+from sharepoint_mcp.web.client import (
+    MAX_BYTES,
+    build_kql,
+    checked_name,
+    share_id,
+    site_base,
+    tenant_origin,
+)
 from sharepoint_mcp.web.errors import WebError, safe_message
 
-from .conftest import CFG, SITE, WHO, FakeTenant
+from .conftest import CFG, MY, PROPS, SITE, WHO, FakeTenant
 
 ROOT = f"GET {SITE}/teams/a/_api/v2.0/drive/root"
 
@@ -107,7 +115,7 @@ def test_read_file_follows_redirects_inside_the_tenant_only(tenant: FakeTenant) 
     finally:
         path.unlink()
     tenant.answers[content] = Response(302, headers={"location": "https://evil.com/"})
-    with pytest.raises(WebError, match="bad_input"):
+    with pytest.raises(WebError, match="outside the tenant"):
         tenant.client().read_file(f"{SITE}/teams/a")
     assert not any("evil.com" in key for key, _ in tenant.calls)
 
@@ -132,3 +140,126 @@ def test_profile_in_use_reads_the_process_list(tmp_path: Path) -> None:
     (tmp_path / "12" / "cmdline").write_bytes(b"chrome\0--user-data-dir=/p/one\0")
     assert profile_in_use(Path("/p/one"), tmp_path)
     assert not profile_in_use(Path("/p/on"), tmp_path)
+
+
+# ── what may be saved as the file ─────────────────────────────────────────
+
+CONTENT = f"GET {SITE}/_api/v2.0/drives/b!d/items/f/content"
+DOWNLOAD = f"{SITE}/teams/a/_layouts/15/download.aspx?UniqueId=1"
+
+
+def _file(name: str = "x.txt", size: int | None = None) -> dict[str, Any]:
+    raw = {"id": "f", "name": name, "file": {}, "parentReference": {"driveId": "b!d"}}
+    return raw if size is None else {**raw, "size": size}
+
+
+@pytest.mark.parametrize(
+    ("location", "expected"),
+    [
+        ("/_layouts/15/AccessDenied.aspx?Source=x", "access_denied"),
+        ("/_layouts/15/Authenticate.aspx?Source=x", "auth_expired"),
+        ("/_forms/default.aspx", "auth_expired"),
+        ("https://login.microsoftonline.com/common", "auth_expired"),
+        ("/teams/a/SitePages/Home.aspx", "instead of the file"),
+        ("/_layouts/15/other", "instead of the file"),
+        ("", "without a target"),
+    ],
+)
+def test_read_file_refuses_redirects_to_pages(
+    tenant: FakeTenant, location: str, expected: str
+) -> None:
+    tenant.answers[ROOT] = _file()
+    tenant.answers[CONTENT] = Response(302, headers={"location": location} if location else {})
+    with pytest.raises(WebError, match=expected):
+        tenant.client().read_file(f"{SITE}/teams/a")
+    assert tenant.calls[-1][0] == CONTENT
+
+
+@pytest.mark.parametrize(
+    ("raw", "answer", "expected"),
+    [
+        (_file(size=9), Response(200, b"short"), "5 of 9 bytes"),
+        (_file("x.docx", 9), Response(200, b"short", {"content-length": "8"}), "5 of 8 bytes"),
+        (_file("x.docx", 9), Response(200, b""), "0 of 9 bytes"),
+        (_file(), Response(200, b"<html>", {"content-type": "text/html; charset=utf-8"}), "page"),
+        # Accepted: SharePoint may list an Office file with a slightly different size.
+        (_file("x.docx", 9), Response(200, b"short"), None),
+        (_file("x.html", 6), Response(200, b"<html>", {"content-type": "text/html"}), None),
+        (_file(size=0), Response(200, b""), None),
+        (_file(size=5), Response(200, b"short", {"content-length": "5"}), None),
+    ],
+)
+def test_read_file_checks_what_it_received(
+    tenant: FakeTenant, raw: dict[str, Any], answer: Response, expected: str | None
+) -> None:
+    tenant.answers[ROOT] = raw
+    tenant.answers[CONTENT] = Response(302, headers={"location": DOWNLOAD})
+    tenant.answers[f"GET {DOWNLOAD}"] = answer
+    if expected:
+        with pytest.raises(WebError, match=rf"transport.*{expected}"):
+            tenant.client().read_file(f"{SITE}/teams/a")
+    else:
+        path = Path(tenant.client().read_file(f"{SITE}/teams/a"))
+        assert path.read_bytes() == answer.body
+        path.unlink()
+
+
+def test_read_file_names_size_and_limit(tenant: FakeTenant) -> None:
+    tenant.answers[ROOT] = _file(size=MAX_BYTES + 1024 * 1024)
+    tenant.answers[CONTENT] = Response(200, b"x")
+    with pytest.raises(WebError, match=r"bad_input.*26\.0 MB; the limit is 25 MB"):
+        tenant.client().read_file(f"{SITE}/teams/a")
+    assert CONTENT not in [key for key, _ in tenant.calls]
+
+
+# ── session probe ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("probe", "expected"),
+    [
+        (Response(429), "transport.*429"),
+        (Response(500), "transport.*500"),
+        (Response(503), "transport.*503"),
+        (Response(302, headers={"location": f"{SITE}/elsewhere"}), "transport.*302"),
+        (Response(401), "auth_expired"),
+        (Response(403), "auth_expired"),
+        (Response(302, headers={"location": f"{SITE}/_forms/default.aspx"}), "auth_expired"),
+    ],
+)
+def test_only_a_missing_session_is_called_expired(
+    tenant: FakeTenant, probe: Response, expected: str
+) -> None:
+    tenant.answers[f"GET {SITE}{WHO}"] = probe
+    tenant.sign_in_works = False
+    with pytest.raises(WebError, match=expected):
+        tenant.client().drives(f"{SITE}/teams/a")
+
+
+def test_sites_work_without_access_to_the_root_site(tenant: FakeTenant) -> None:
+    tenant.answers[f"GET {SITE}{WHO}"] = Response(403)
+    tenant.answers[f"GET {SITE}/teams/a/_api/v2.0/drives"] = {"value": [{"name": "Documents"}]}
+    assert tenant.client().drives(f"{SITE}/teams/a")[0]["name"] == "Documents"
+    assert tenant.client().signed_in_user() == "ext-jane.doe@contoso.com"
+    tenant.answers[f"GET {MY}{WHO}"] = Response(403)
+    with pytest.raises(WebError, match="access_denied"):
+        tenant.client().signed_in_user()
+
+
+def test_shared_list_works_without_a_confirmed_own_onedrive() -> None:
+    class Searchable(FakeTenant):
+        def send(self, method: str, url: str, *args: Any, **kwargs: Any) -> Response:
+            res = super().send(method, url, *args, **kwargs)
+            return Response(200, b"{}") if "/_api/search/query" in url else res
+
+    tenant = Searchable()
+    shared = f"GET {MY}/_api/v2.0/me/drive/sharedWithMe"
+    tenant.answers[shared] = {"value": [{"name": "a.txt", "file": {}}]}
+    assert tenant.client().shared_with_me()["note"] is None
+    assert sum("-path" in key for key, _ in tenant.calls) == 2
+    tenant.calls.clear()
+    tenant.answers[PROPS] = {"PersonalUrl": f"{MY}/personal/someone_else/"}
+    result = tenant.client().shared_with_me()
+    assert [item["name"] for item in result["shared_list"]] == ["a.txt"]
+    assert "own items are included" in result["note"]
+    assert not any("-path" in key for key, _ in tenant.calls)

@@ -269,8 +269,11 @@ Known limits:
 
 - Upload never overwrites, the target folder must exist, and names with `#` or `%` are refused. Delete takes single files and moves them to the recycle bin.
 - When SharePoint refuses a write with status 403, the error says whether you lack write permission, have it and were refused anyway, or whether the cause is unknown, each with SharePoint's own status, code and message.
+- Downloads and uploads are limited to 25 MB. They run at less than 1 MB/s, and the server answers no other call meanwhile.
+- If the answer to a write is lost, the error says that the outcome is unknown: list the folder before you repeat it.
+- Without access to the tenant's root site, sharing links, search and the site list may fail, because they use endpoints there. This case has not been tested live.
 - `login` and `sp_auth_begin` need a display. On a headless machine, sign in through the Outlook or Teams web server that shares the profile. The sign-in window has not been tested live.
-- The server waits while another browser runs on the profile (detected on Linux only). Other servers may not wait, so avoid parallel calls.
+- The server waits while another browser runs on the profile (detected on Linux only). Another program can still start a browser in the moment between this check and the start, and other servers may not wait at all, so avoid parallel calls.
 
 ## Roadmap
 
