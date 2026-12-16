@@ -38,6 +38,11 @@ from sharepoint_mcp.auth.flow import (
 )
 from sharepoint_mcp.auth.login_tools import login_begin as _do_login_begin
 from sharepoint_mcp.auth.login_tools import login_status as _do_login_status
+from sharepoint_mcp.connection import (
+    SharepointConnectionError,
+    connection_type,
+    load_web_config,
+)
 from sharepoint_mcp.tools.bulk import open_many as _do_open_many
 from sharepoint_mcp.tools.bulk import save_many as _do_save_many
 from sharepoint_mcp.tools.changes import changes as _do_changes
@@ -1029,7 +1034,7 @@ def register_search_tools(mcp_instance: FastMCP) -> None:
 # ── build ─────────────────────────────────────────────────────────────────
 
 
-def _emit_startup_banner(groups: set[str], writes: bool) -> None:
+def _emit_startup_banner(groups: set[str], writes: bool, connection: str = "graph") -> None:
     """Emit one stderr line on startup announcing version + config.
 
     Lets MCP-client log windows show which version is actually running
@@ -1040,7 +1045,8 @@ def _emit_startup_banner(groups: set[str], writes: bool) -> None:
     sys.stderr.write(
         f"mcp-server-sharepoint {__version__} — "
         f"groups=[{sorted_groups}] "
-        f"writes={'true' if writes else 'false'}\n"
+        f"writes={'true' if writes else 'false'}"
+        f"{' connection=web' if connection == 'web' else ''}\n"
     )
     sys.stderr.flush()
 
@@ -1048,21 +1054,32 @@ def _emit_startup_banner(groups: set[str], writes: bool) -> None:
 def _build_server() -> FastMCP:
     """Build and return a FastMCP server with the right tools registered.
 
-    Two startup-time validations, both designed to fail loudly:
+    Startup-time validations, all designed to fail loudly:
 
     - `SP_ALLOW_WRITES` must be exactly `true` or `false`; anything
       else raises `SharepointConsentNotConfiguredError` with onboarding
       help.
     - `SP_TOOL_GROUPS`, if set, must contain only known group names;
       a typo raises `SharepointToolGroupsError`.
+    - `SP_CONNECTION`, if set, must be `graph` or `web`, and a web profile
+      needs its host; otherwise raises `SharepointConnectionError`.
 
-    Both exceptions propagate so the operator sees them on stderr at
+    The exceptions propagate so the operator sees them on stderr at
     process-start time, not mid-protocol-handshake.
     """
     writes = validate_consent_config()
     groups = parse_tool_groups(os.environ.get(TOOL_GROUPS_ENV))
 
-    server = FastMCP("mcp-server-sharepoint")
+    connection = connection_type()
+    server: FastMCP
+    if connection == "web":
+        from sharepoint_mcp.web.server import WebFastMCP
+
+        web = WebFastMCP("mcp-server-sharepoint", load_web_config(_get_profile()), writes=writes)
+        web.register_web_only_tools(groups)
+        server = web
+    else:
+        server = FastMCP("mcp-server-sharepoint")
     register_auth_tools(server)  # always on
 
     if "site" in groups:
@@ -1082,7 +1099,7 @@ def _build_server() -> FastMCP:
     if "search" in groups:
         register_search_tools(server)
 
-    _emit_startup_banner(groups, writes)
+    _emit_startup_banner(groups, writes, connection)
     return server
 
 
@@ -1091,7 +1108,11 @@ def _build_server() -> FastMCP:
 # mid-protocol-handshake.
 try:
     mcp: FastMCP = _build_server()
-except (SharepointConsentNotConfiguredError, SharepointToolGroupsError) as err:
+except (
+    SharepointConnectionError,
+    SharepointConsentNotConfiguredError,
+    SharepointToolGroupsError,
+) as err:
     sys.stderr.write(str(err) + "\n")
     sys.stderr.flush()
     raise
