@@ -25,8 +25,7 @@ from sharepoint_mcp.web.client import WebClient
 from sharepoint_mcp.web.errors import WebError
 
 _OWN_ONLY = (
-    "WEB PROFILE, UNVERIFIED (never succeeded against a real tenant): "
-    "works only in the signed-in user's own OneDrive "
+    "WEB PROFILE: works only in the signed-in user's own OneDrive "
     "(https://<tenant>-my.sharepoint.com/personal/<user>); any other target is refused. "
 )
 _DESCRIPTIONS = {
@@ -43,8 +42,8 @@ _NOTES = {
     "sp_site_list": "WEB PROFILE: from the search index; `id` is empty. ",
     "sp_drive_folder_list": "WEB PROFILE: also accepts sharing links. ",
     "sp_drive_file_read": "WEB PROFILE: also accepts sharing links; up to 100 MB. ",
-    "sp_drive_file_upload": _OWN_ONLY + "The folder must exist; up to 100 MB. ",
-    "sp_drive_file_delete": _OWN_ONLY + "Single files only, no folders. ",
+    "sp_drive_file_upload": _OWN_ONLY + "The folder must exist; up to 100 MB; no # or % in names. ",
+    "sp_drive_file_delete": _OWN_ONLY + "Single files only; they go to the recycle bin. ",
 }
 
 

@@ -35,9 +35,10 @@ class FakeTenant:
             f"GET {SITE}{WHO}": user,
             f"GET {MY}{WHO}": user,
             PROPS: {"PersonalUrl": f"{OWN}/"},
-            f"GET {OWN}/_api/v2.0/drive": {"id": "b!own"},
+            f"GET {OWN}/_api/v2.0/drive": {"id": "b!own", "webUrl": f"{OWN}/Documents"},
             f"GET {OWN}/_api/v2.0/drive/root": {
                 "id": "ROOT",
+                "webUrl": f"{OWN}/Documents",
                 "folder": {},
                 "parentReference": {"driveId": "b!own"},
             },

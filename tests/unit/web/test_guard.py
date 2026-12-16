@@ -10,14 +10,33 @@ from typing import Any
 
 import pytest
 
+from sharepoint_mcp.web.browser import Response
 from sharepoint_mcp.web.errors import WebError
-from sharepoint_mcp.web.guard import OwnDrive, assert_own_item, assert_write_request, own_base_url
+from sharepoint_mcp.web.guard import (
+    OwnDrive,
+    assert_own_item,
+    assert_write_request,
+    odata_literal,
+    own_base_url,
+)
 
 from .conftest import MY, OWN, PROPS, SITE, FakeTenant
 
-DRIVE = OwnDrive(OWN, "b!own")
+LIBRARY = "/personal/ext-jane_doe_contoso_com/Documents"
+DRIVE = OwnDrive(OWN, "b!own", LIBRARY)
 LOGIN = "i:0#.f|membership|ext-jane.doe@contoso.com"
-PUT = f"{OWN}/_api/v2.0/drive/items/01ABC:/a%20b.txt:/content?@name.conflictBehavior=fail"
+UID = "0a1b2c3d-0000-4000-8000-00000000000f"
+
+
+def _add(folder: str = LIBRARY, name: str = "t.txt") -> str:
+    return (
+        f"{OWN}/_api/web/GetFolderByServerRelativeUrl('{folder}')"
+        f"/Files/add(url='{name}',overwrite=false)"
+    )
+
+
+ADD = _add()
+RECYCLE = f"{OWN}/_api/web/GetFileById('{UID}')/recycle()"
 
 
 def test_own_base_url_accepts_the_own_onedrive() -> None:
@@ -40,44 +59,61 @@ def test_own_base_url_refuses_everything_else(url: str, login: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("method", "url"),
+    "url",
     [
-        ("POST", f"{OWN}/_api/contextinfo"),
-        ("PUT", PUT),
-        ("DELETE", f"{OWN}/_api/v2.0/drive/items/01ABC"),
+        f"{OWN}/_api/contextinfo",
+        ADD,
+        _add(f"{LIBRARY}/a%20b", "it%27%27s%20%28new%29.txt"),
+        RECYCLE,
     ],
 )
-def test_guard_allows_the_three_shapes(method: str, url: str) -> None:
-    assert_write_request(method, url, writes=True, own=DRIVE)
+def test_guard_allows_the_three_shapes(url: str) -> None:
+    assert_write_request("POST", url, writes=True, own=DRIVE)
     with pytest.raises(WebError, match="write_disabled"):
-        assert_write_request(method, url, writes=False, own=DRIVE)
+        assert_write_request("POST", url, writes=False, own=DRIVE)
     with pytest.raises(WebError, match="write_forbidden"):
-        assert_write_request(method, url, writes=True, own=None)
+        assert_write_request("POST", url, writes=True, own=None)
+    for method in ("PUT", "DELETE", "PATCH"):
+        with pytest.raises(WebError, match="write_forbidden"):
+            assert_write_request(method, url, writes=True, own=DRIVE)
 
 
 @pytest.mark.parametrize(
-    ("method", "url"),
+    "url",
     [
-        ("PUT", PUT.replace("ext-jane_doe", "john_roe")),
-        ("PUT", PUT.replace("-my.", ".")),
-        ("PUT", PUT.replace("contoso_com/", "contoso_com2/")),
-        ("PUT", PUT.replace("=fail", "=replace")),
-        ("PUT", PUT.split("?")[0]),
-        ("PUT", PUT.replace("a%20b.txt", "%2e%2e")),
-        ("PUT", PUT.replace("/_api", "/../john_roe/_api")),
-        ("DELETE", f"{OWN}/_api/v2.0/drives/other/items/01ABC"),
-        ("DELETE", f"{OWN}/_api/v2.0/drive/root"),
-        ("DELETE", f"{OWN}/_api/web"),
-        ("DELETE", f"{OWN}/_api/v2.0/drive/items/01ABC/permissions/1"),
-        ("DELETE", f"{OWN}/_api/v2.0/drive/items/01ABC\n"),
-        ("PATCH", f"{OWN}/_api/v2.0/drive/items/01ABC"),
-        ("POST", f"{OWN}/_api/v2.0/drive/items/01ABC/createLink"),
-        ("POST", f"{OWN}/_api/v2.0/drive/items/01ABC/checkout"),
+        ADD.replace(OWN, f"{MY}/personal/john_roe_contoso_com", 1),
+        ADD.replace(OWN, f"{SITE}/teams/a", 1),
+        ADD.replace("overwrite=false", "overwrite=true"),
+        ADD.replace(",overwrite=false", ""),
+        _add("/personal/john_roe_contoso_com/Documents"),
+        _add("/personal/ext-jane_doe_contoso_com/Style%20Library"),
+        _add(f"{LIBRARY}2"),
+        _add(f"{LIBRARY}/../../john_roe_contoso_com/Documents"),
+        _add(f"{LIBRARY}/%2e%2e/Other"),
+        _add(f"{LIBRARY}%27)/Files/add(url=%27x"),
+        _add(name="%2e%2e"),
+        _add(name="a%2fb.txt"),
+        _add(name="a%27b.txt"),
+        _add(name="a%2525.txt"),
+        RECYCLE.replace("/recycle()", ""),
+        RECYCLE.replace("GetFileById", "GetFolderById"),
+        RECYCLE.replace(UID, "x"),
+        RECYCLE + "\n",
+        f"{OWN}/_api/web/GetFileById('{UID}')/CheckOut()",
+        f"{OWN}/_api/v2.0/drive/items/01ABC/createLink",
+        f"{OWN}/_api/web",
     ],
 )
-def test_guard_refuses_any_other_write(method: str, url: str) -> None:
+def test_guard_refuses_any_other_write(url: str) -> None:
     with pytest.raises(WebError, match="write_forbidden"):
-        assert_write_request(method, url, writes=True, own=DRIVE)
+        assert_write_request("POST", url, writes=True, own=DRIVE)
+
+
+def test_odata_literal_escapes_quotes_and_refuses_ambiguous_names() -> None:
+    assert_write_request("POST", _add(name=odata_literal("it's (1) ä.txt")), writes=True, own=DRIVE)
+    for name in ("a#b", "100%"):
+        with pytest.raises(WebError, match="bad_input"):
+            odata_literal(name)
 
 
 @pytest.mark.parametrize(
@@ -104,12 +140,32 @@ def local_file(tmp_path: Path) -> str:
     return str(path)
 
 
+LOOKUP = f"GET {OWN}/_api/web/GetFileByServerRelativeUrl('{LIBRARY}/{{}}')"
+SELECT = "?$select=UniqueId,ServerRelativeUrl"
+
+
 def test_upload_goes_to_the_own_onedrive_with_a_digest(tenant: FakeTenant, local_file: str) -> None:
-    put = f"PUT {OWN}/_api/v2.0/drive/items/ROOT:/t.txt:/content?@name.conflictBehavior=fail"
-    tenant.answers[put] = {"name": "t.txt", "size": 5}
-    assert tenant.client().upload(local_file, OWN)["size"] == 5
-    assert [key for key, _ in tenant.writes] == [f"POST {OWN}/_api/contextinfo", put]
+    tenant.answers[f"POST {ADD}"] = {
+        "Name": "t.txt",
+        "Length": "5",
+        "ServerRelativeUrl": f"{LIBRARY}/t.txt",
+    }
+    result = tenant.client().upload(local_file, OWN)
+    assert (result["size"], result["web_url"]) == (5, f"{OWN}/Documents/t.txt")
+    assert [key for key, _ in tenant.writes] == [f"POST {OWN}/_api/contextinfo", f"POST {ADD}"]
     assert tenant.writes[1][1]["x-requestdigest"] == "digest"
+
+
+def test_upload_never_overwrites(tenant: FakeTenant, local_file: str) -> None:
+    body = b'{"odata.error":{"code":"-2130575257, SPException","message":{"value":"exists"}}}'
+    tenant.answers[f"POST {ADD}"] = Response(400, body)
+    with pytest.raises(WebError, match="conflict"):
+        tenant.client().upload(local_file, OWN)
+    tenant.calls.clear()
+    tenant.answers[LOOKUP.format("t.txt") + SELECT] = {"UniqueId": UID}
+    with pytest.raises(WebError, match="conflict"):
+        tenant.client().upload(local_file, OWN)
+    assert tenant.writes == []
 
 
 def test_nothing_is_sent_while_writes_are_off(tenant: FakeTenant, local_file: str) -> None:
@@ -139,12 +195,13 @@ def test_writes_stop_when_the_profile_names_another_onedrive(tenant: FakeTenant)
     assert tenant.writes == []
 
 
-def test_delete_takes_one_own_file_by_id_and_version(tenant: FakeTenant) -> None:
+def test_delete_recycles_one_own_file(tenant: FakeTenant) -> None:
     root = f"GET {OWN}/_api/v2.0/drive/root:"
-    own = {"eTag": '"v1"', "parentReference": {"driveId": "b!own"}}
+    own = {"parentReference": {"driveId": "b!own"}}
     tenant.answers[f"{root}/d/t.txt"] = {"id": "F1", "file": {}, **own}
     tenant.answers[f"{root}/d"] = {"id": "D1", "folder": {}, **own}
-    tenant.answers[f"DELETE {OWN}/_api/v2.0/drive/items/F1"] = {}
+    tenant.answers[LOOKUP.format("d/t.txt") + SELECT] = {"UniqueId": UID}
+    tenant.answers[f"POST {RECYCLE}"] = {"value": UID}
     client = tenant.client()
     for site, path, kind in (
         (OWN, "d", "bad_input"),
@@ -155,10 +212,5 @@ def test_delete_takes_one_own_file_by_id_and_version(tenant: FakeTenant) -> None
         with pytest.raises(WebError, match=kind):
             client.delete_file(site, path)
     assert tenant.writes == []
-    assert client.delete_file(OWN, "d/t.txt") == {
-        "deleted": True,
-        "path": "d/t.txt",
-    }
-    key, headers = tenant.writes[1]
-    assert key == f"DELETE {OWN}/_api/v2.0/drive/items/F1"
-    assert headers["if-match"] == '"v1"'
+    assert client.delete_file(OWN, "d/t.txt") == {"deleted": True, "path": "d/t.txt"}
+    assert [key for key, _ in tenant.writes] == [f"POST {OWN}/_api/contextinfo", f"POST {RECYCLE}"]

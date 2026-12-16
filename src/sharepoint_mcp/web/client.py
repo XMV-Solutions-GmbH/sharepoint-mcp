@@ -24,7 +24,13 @@ from sharepoint_mcp.tools.read import _write_temp
 from sharepoint_mcp.tools.sites import _one_drive
 from sharepoint_mcp.web.browser import Http, Response, Runner
 from sharepoint_mcp.web.errors import WebError
-from sharepoint_mcp.web.guard import OwnDrive, assert_own_item, assert_write_request, own_base_url
+from sharepoint_mcp.web.guard import (
+    OwnDrive,
+    assert_own_item,
+    assert_write_request,
+    odata_literal,
+    own_base_url,
+)
 
 MAX_BYTES = 100 * 1024 * 1024
 _JSON = {"accept": "application/json;odata=nometadata"}
@@ -119,6 +125,11 @@ def _item(raw: dict[str, Any]) -> dict[str, Any]:
     return _extract_items({"value": [{**raw, **(raw.get("remoteItem") or {})}]})[0]
 
 
+def server_path(url: str) -> str:
+    """Return the decoded server-relative path of a folder URL."""
+    return unquote(urlparse(url).path).rstrip("/")
+
+
 def checked_name(name: str) -> str:
     """Return `name` if it is one plain path segment allowed in OneDrive."""
     if len(name) > 200 or _BAD_NAME.search(name):
@@ -147,12 +158,14 @@ def _check(res: Response) -> Response:
         detail = " ".join(str(part) for part in (error.get("code"), text) if part)
     except (ValueError, AttributeError):
         detail = ""
+    # The classic API reports an existing file with this code and status 400.
+    exists = "-2130575257" in detail
     # SharePoint reports a missing file as 403 with the HRESULT for "file not found".
     if res.status == 404 or "0x80070002" in detail:
         kind = "not_found"
     else:
         kinds = {401: "access_denied", 403: "access_denied", 409: "conflict", 412: "conflict"}
-        kind = kinds.get(res.status, "transport")
+        kind = "conflict" if exists else kinds.get(res.status, "transport")
     detail = detail.rstrip(".") or "no detail"
     raise WebError(kind, f"SharePoint answered with status {res.status}: {detail}.")
 
@@ -201,23 +214,33 @@ class _Session:
             personal = str(self.json(url).get("PersonalUrl") or "")
             base = own_base_url(personal, self.login_name(my), my)
             drive = self.json(f"{base}/_api/v2.0/drive")
-            self._own = OwnDrive(base, str(drive.get("id") or ""))
+            library = server_path(str(drive.get("webUrl") or ""))
+            self._own = OwnDrive(base, str(drive.get("id") or ""), library)
         return self._own
 
-    def write(
-        self, method: str, path: str, headers: dict[str, str], data: bytes | None = None
-    ) -> Response:
+    def write(self, path: str, data: bytes | None = None) -> Response:
+        """POST to `path` below the user's own OneDrive site."""
         own = self.own_drive()
 
-        def send(verb: str, url: str, extra: dict[str, str], body: bytes | None) -> Response:
-            assert_write_request(verb, url, writes=self._writes, own=own)
-            return _check(self._http.send(verb, url, {**_JSON, **extra}, body))
+        def post(url: str, extra: dict[str, str], body: bytes | None) -> Response:
+            assert_write_request("POST", url, writes=self._writes, own=own)
+            return _check(self._http.send("POST", url, {**_JSON, **extra}, body))
 
         # Check the real write before even asking for the form digest.
-        assert_write_request(method, own.base_url + path, writes=self._writes, own=own)
-        digest = _parse(send("POST", f"{own.base_url}/_api/contextinfo", {}, None))
-        value = str(digest.get("FormDigestValue") or "")
-        return send(method, own.base_url + path, {**headers, "x-requestdigest": value}, data)
+        assert_write_request("POST", own.base_url + path, writes=self._writes, own=own)
+        digest = _parse(post(f"{own.base_url}/_api/contextinfo", {}, None))
+        headers = {"x-requestdigest": str(digest.get("FormDigestValue") or "")}
+        return post(own.base_url + path, headers, data)
+
+    def own_file(self, path: str) -> dict[str, Any] | None:
+        """Look up a file in the own OneDrive by server-relative path; None if missing."""
+        url = f"{self.own_drive().base_url}/_api/web/GetFileByServerRelativeUrl('"
+        try:
+            return self.json(f"{url}{odata_literal(path)}')?$select=UniqueId,ServerRelativeUrl")
+        except WebError as err:
+            if err.kind == "not_found":
+                return None
+            raise
 
     def resolve(self, url: str) -> tuple[dict[str, Any], str]:
         """Resolve a site, library, folder or file URL or a sharing link to its driveItem."""
@@ -403,20 +426,23 @@ class WebClient:
             assert_own_item(parent, s.own_drive())
             if "folder" not in parent:
                 raise WebError("bad_input", "target_folder_url is not a folder.")
+            folder = server_path(str(parent.get("webUrl") or ""))
+            if s.own_file(f"{folder}/{target}") is not None:
+                raise WebError("conflict", f"{target} already exists.")
+            # overwrite=false covers a file created since the check.
             res = s.write(
-                "PUT",
-                f"/_api/v2.0/drive/items/{parent.get('id')}:/{quote(target, safe='')}"
-                ":/content?@name.conflictBehavior=fail",
-                {"content-type": "application/octet-stream"},
+                f"/_api/web/GetFolderByServerRelativeUrl('{odata_literal(folder)}')"
+                f"/Files/add(url='{odata_literal(target)}',overwrite=false)",
                 data,
             )
             item = _parse(res)
+            created = str(item.get("ServerRelativeUrl") or f"{folder}/{target}")
             return {
-                "name": str(item.get("name") or target),
-                "web_url": str(item.get("webUrl") or ""),
-                "etag": str(item.get("eTag") or ""),
-                "size": int(item.get("size") or 0),
-                "last_modified": str(item.get("lastModifiedDateTime") or ""),
+                "name": str(item.get("Name") or target),
+                "web_url": self._cfg.my_origin + quote(created, safe="/"),
+                "etag": str(item.get("ETag") or ""),
+                "size": int(item.get("Length") or 0),
+                "last_modified": str(item.get("TimeLastModified") or ""),
             }
 
         return dict(self._run(work))
@@ -438,10 +464,10 @@ class WebClient:
             assert_own_item(raw, own)
             if "file" not in raw:
                 raise WebError("bad_input", "A web profile deletes single files only.")
-            if not raw.get("eTag"):
-                raise WebError("transport", "No version tag received, so nothing was deleted.")
-            item_path = f"/_api/v2.0/drive/items/{raw.get('id')}"
-            s.write("DELETE", item_path, {"if-match": str(raw["eTag"])})
+            found = s.own_file(f"{own.library}/{'/'.join(relative)}")
+            if found is None or not found.get("UniqueId"):
+                raise WebError("not_found", "The file was not found, so nothing was deleted.")
+            s.write(f"/_api/web/GetFileById('{found['UniqueId']}')/recycle()")
             return {"deleted": True, "path": "/".join(relative)}
 
         return dict(self._run(work))
