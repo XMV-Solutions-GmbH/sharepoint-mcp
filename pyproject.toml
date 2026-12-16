@@ -51,6 +51,9 @@ Changelog = "https://github.com/XMV-Solutions-GmbH/sharepoint-mcp/blob/main/CHAN
 mcp-server-sharepoint = "sharepoint_mcp.cli:main"
 
 [project.optional-dependencies]
+# Only for SP_CONNECTION=web. Pinned to one minor version: each one brings its own Chromium, and
+# a newer Chromium may convert the browser profile so that the sibling servers cannot open it.
+web = ["playwright>=1.61,<1.62"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
@@ -103,6 +106,10 @@ module = "tests.*"
 disallow_untyped_decorators = false
 disallow_untyped_calls = false  # keyring + cryptography lack type stubs; tests
                                 # use them directly to construct fake backends.
+
+[[tool.mypy.overrides]]
+module = "playwright.*"
+ignore_missing_imports = true  # optional extra
 
 [tool.pytest.ini_options]
 minversion = "8.0"

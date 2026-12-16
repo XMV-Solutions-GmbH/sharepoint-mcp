@@ -247,6 +247,34 @@ Three layers of "don't accidentally damage anything":
 
 The threat model is "your local OS account is trusted" — same as `~/.ssh/id_rsa`, `gh` tokens, `aws` config. The tool isn't designed to defend against host compromise; it's designed to keep audit trails honest under normal use.
 
+## Web profiles: tenants without Graph consent
+
+A profile is either of type `graph` (default, everything above) or `web`. A web profile uses your own signed-in browser profile instead of Microsoft Graph, for tenants where no Graph app is consented. The tools keep their names and parameters; a tool the web type cannot offer says so in its description and answers with an `unsupported` error.
+
+```bash
+uv tool install "mcp-server-sharepoint[web]"
+mcp-server-sharepoint setup   # installs Chromium
+```
+
+| Variable | Meaning |
+|---|---|
+| `SP_CONNECTION` | `graph` (default) or `web` |
+| `SP_WEB_HOST` | The tenant's host, e.g. `contoso.sharepoint.com`; required for `web` |
+| `SP_BROWSER_PROFILE` | Browser profile folder; default `~/.synca/profiles/<SP_PROFILE>`, shared with the Outlook and Teams web servers |
+| `SP_ALLOW_WRITES` | As above. On a web profile writing is also limited to your own OneDrive |
+
+Available: `sp_auth_*`, `sp_site_list`, `sp_site_drive_list`, `sp_drive_folder_list`, `sp_drive_file_read`, `sp_search_query`, `sp_drive_file_upload`, `sp_drive_file_delete` (both only with `SP_ALLOW_WRITES=true`), and two tools only this type has: `sp_share_received_list` (shared with me) and `sp_drive_item_resolve` (what a sharing link points to).
+
+Known limits:
+
+- Upload never overwrites, the target folder must exist, and names with `#` or `%` are refused. Delete takes single files and moves them to the recycle bin.
+- When SharePoint refuses a write with status 403, the error says whether you lack write permission, have it and were refused anyway, or whether the cause is unknown, each with SharePoint's own status, code and message.
+- Downloads and uploads are limited to 25 MB. They are slow, and the server answers no other call meanwhile.
+- If the answer to a write is lost, the error says that the outcome is unknown: list the folder before you repeat it.
+- Without access to the tenant's root site, sharing links, search and the site list may fail, because they use endpoints there. This case has not been tested live.
+- `login` and `sp_auth_begin` need a display. On a headless machine, sign in through the Outlook or Teams web server that shares the profile. The sign-in window has not been tested live.
+- The server waits while another browser runs on the profile (detected on Linux only). Another program can still start a browser in the moment between this check and the start, and other servers may not wait at all, so avoid parallel calls.
+
 ## Roadmap
 
 | Version | Status | Theme | Highlights |

@@ -3,15 +3,19 @@
 # SPDX-FileContributor: David Koller <david.koller@xmv.de>
 """Command-line entry point.
 
-Three commands:
+Commands:
 
 - `mcp-server-sharepoint login [--profile NAME]` — interactive Device Code
   flow, persists the resulting tokens to the configured TokenStore.
   Run once per profile; subsequent MCP-server starts use the cached
   refresh token silently.
 - `mcp-server-sharepoint logout [--profile NAME]` — clears cached credentials.
+- `mcp-server-sharepoint setup` — installs the Chromium a web profile needs.
 - `mcp-server-sharepoint` (no command) — starts the MCP server on stdio.
   This is what `.mcp.json` invokes.
+
+On a web profile (`SP_CONNECTION=web`) `login` opens a browser window instead,
+and `logout` is refused because other servers share the browser profile.
 
 The login/logout subcommands deliberately mirror the `gh auth
 login` / `gh auth logout` pattern: auth setup is out-of-band, the
@@ -61,7 +65,40 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Profile name. Default: 'default'.",
     )
 
+    subparsers.add_parser(
+        "setup",
+        help="Install the Chromium browser that a web profile (SP_CONNECTION=web) needs.",
+    )
+
     return parser
+
+
+def _web_command(command: str, profile: str) -> int:
+    """Run `setup`, or `login` / `logout` for a web profile."""
+    import subprocess
+    import sys
+
+    from sharepoint_mcp.connection import SharepointConnectionError, load_web_config
+    from sharepoint_mcp.web.browser import import_playwright, profile_in_use
+    from sharepoint_mcp.web.errors import WebError
+    from sharepoint_mcp.web.login import has_display, run_window
+
+    try:
+        if command == "logout":
+            raise WebError("unsupported", "Other servers share the browser profile.")
+        import_playwright()
+        if command == "setup":
+            return subprocess.call([sys.executable, "-m", "playwright", "install", "chromium"])
+        cfg = load_web_config(profile)
+        if not has_display():
+            raise WebError("setup_missing", "A display is needed to show the sign-in window.")
+        if profile_in_use(cfg.browser_profile):
+            raise WebError("profile_busy", "The browser profile is in use.")
+        cfg.browser_profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return 0 if run_window(str(cfg.browser_profile), cfg.site_origin) else 1
+    except (SharepointConnectionError, WebError) as err:
+        sys.stderr.write(f"{err}\n")
+        return 2
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -85,12 +122,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
+    if args.command == "setup":
+        return _web_command("setup", "default")
+
     if args.command != "logout":
         try:
             validate_consent_config()
         except SharepointConsentNotConfiguredError as err:
             sys.stderr.write(str(err) + "\n")
             return 2
+
+    from sharepoint_mcp.connection import SharepointConnectionError, connection_type
+
+    try:
+        web = connection_type() == "web"
+    except SharepointConnectionError as err:
+        sys.stderr.write(f"{err}\n")
+        return 2
+    if web and args.command:
+        return _web_command(args.command, args.profile)
 
     if args.command == "login":
         from sharepoint_mcp.auth import interactive_login

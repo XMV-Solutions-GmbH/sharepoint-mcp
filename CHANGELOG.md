@@ -20,6 +20,14 @@ prompt snippets, and any external scripts that reference old names must
 be updated. The full rename map is in
 [#107's first comment](https://github.com/XMV-Solutions-GmbH/sharepoint-mcp/issues/107#issuecomment-4499111873).
 
+### Added — Web profiles
+
+- `SP_CONNECTION=web` serves a profile through the operator's signed-in browser
+  session, for tenants where no Graph app is consented. Optional extra `web`;
+  Graph stays the default and needs no browser. Upload and delete are limited
+  to the user's own OneDrive. New on web profiles only: `sp_share_received_list`
+  and `sp_drive_item_resolve`. New command: `mcp-server-sharepoint setup`.
+
 ### Changed (breaking) — Nomenclature
 
 All 36 tools renamed to encode their SharePoint entity category in the
